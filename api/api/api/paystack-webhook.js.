@@ -1,0 +1,160 @@
+
+const crypto = require("crypto");
+
+module.exports.config = {
+  api: {
+    bodyParser: false
+  }
+};
+
+module.exports = async (req, res) => {
+  if (req.method !== "POST") {
+    return res.status(405).json({
+      success: false,
+      message: "Method not allowed"
+    });
+  }
+
+  try {
+    const secret = process.env.PAYSTACK_SECRET_KEY;
+    const supabaseUrl = process.env.SUPABASE_URL;
+    const supabaseKey =
+      process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+    if (!secret || !supabaseUrl || !supabaseKey) {
+      return res.status(503).json({
+        success: false,
+        message: "Webhook is not configured."
+      });
+    }
+
+    const chunks = [];
+
+    for await (const chunk of req) {
+      chunks.push(Buffer.from(chunk));
+    }
+
+    const rawBody = Buffer.concat(chunks);
+
+    const signature = req.headers["x-paystack-signature"];
+
+    if (!signature) {
+      return res.status(401).json({
+        success: false,
+        message: "Missing signature."
+      });
+    }
+
+    const expected = crypto
+      .createHmac("sha512", secret)
+      .update(rawBody)
+      .digest("hex");
+
+    const receivedBuffer = Buffer.from(signature, "hex");
+    const expectedBuffer = Buffer.from(expected, "hex");
+
+    if (
+      receivedBuffer.length !== expectedBuffer.length ||
+      !crypto.timingSafeEqual(receivedBuffer, expectedBuffer)
+    ) {
+      return res.status(401).json({
+        success: false,
+        message: "Invalid signature."
+      });
+    }
+
+    const event = JSON.parse(rawBody.toString("utf8"));
+
+    if (event.event !== "charge.success") {
+      return res.status(200).json({
+        success: true,
+        message: "Event received."
+      });
+    }
+
+    const payment = event.data;
+
+    if (
+      payment.status !== "success" ||
+      payment.amount !== 3000000 ||
+      payment.currency !== "NGN" ||
+      !payment.reference
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Payment details do not match."
+      });
+    }
+
+    const baseUrl = supabaseUrl.replace(/\/$/, "");
+
+    const lookup = await fetch(
+      `${baseUrl}/rest/v1/registrations?payment_reference=eq.${encodeURIComponent(payment.reference)}&select=id,payment_status`,
+      {
+        headers: {
+          apikey: supabaseKey,
+          Authorization: `Bearer ${supabaseKey}`
+        }
+      }
+    );
+
+    const records = await lookup.json();
+
+    if (!lookup.ok || !Array.isArray(records)) {
+      return res.status(500).json({
+        success: false,
+        message: "Could not check registration."
+      });
+    }
+
+    if (records.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Registration not found."
+      });
+    }
+
+    if (records[0].payment_status === "paid") {
+      return res.status(200).json({
+        success: true,
+        message: "Payment already confirmed."
+      });
+    }
+
+    const update = await fetch(
+      `${baseUrl}/rest/v1/registrations?payment_reference=eq.${encodeURIComponent(payment.reference)}&payment_status=eq.pending`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          apikey: supabaseKey,
+          Authorization: `Bearer ${supabaseKey}`,
+          Prefer: "return=representation"
+        },
+        body: JSON.stringify({
+          payment_status: "paid",
+          paystack_transaction_id: String(payment.id),
+          paid_at: new Date().toISOString()
+        })
+      }
+    );
+
+    if (!update.ok) {
+      return res.status(500).json({
+        success: false,
+        message: "Could not update payment status."
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Payment confirmed."
+    });
+
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: "Webhook processing failed."
+    });
+  }
+};
